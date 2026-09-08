@@ -79,9 +79,27 @@ static Align getAlign(GlobalVariable *GV) {
       GV->getDataLayout().getPreferredAlign(GV));
 }
 
+static bool isComdatLeaderWithAliveMembers(GlobalVariable *GV, const SmallPtrSetImpl<const GlobalValue *> &UsedGlobals) {
+  if (const Comdat *C = GV->getComdat()) {
+    if (C->getName() == GV->getName()) {
+      for (const GlobalValue &Member : GV->getParent()->global_values()) {
+        if (Member.getComdat() == C && &Member != GV) {
+          if (!Member.use_empty() || !Member.isDiscardableIfUnused() || UsedGlobals.count(&Member)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 static bool
 isUnmergeableGlobal(GlobalVariable *GV,
                     const SmallPtrSetImpl<const GlobalValue *> &UsedGlobals) {
+  // FOR COFF: Prevent ConstantMerge from merging and destroying COMDAT leaders
+  if (isComdatLeaderWithAliveMembers(GV, UsedGlobals))
+    return true;
   // Only process unnamed_addr constants with initializers in the default
   // address space.
   return !GV->isConstant() || !GV->hasDefinitiveInitializer() ||
@@ -155,9 +173,11 @@ static bool mergeConstants(Module &M) {
       // If this GV is dead, remove it.
       GV.removeDeadConstantUsers();
       if (GV.use_empty() && GV.hasLocalLinkage()) {
-        GV.eraseFromParent();
-        ++ChangesMade;
-        continue;
+        if (!isComdatLeaderWithAliveMembers(&GV, UsedGlobals)) {
+          GV.eraseFromParent();
+          ++ChangesMade;
+          continue;
+        }
       }
 
       if (isUnmergeableGlobal(&GV, UsedGlobals))
